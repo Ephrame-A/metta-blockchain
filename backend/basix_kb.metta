@@ -234,12 +234,12 @@
 
 ;; Function: createFundingCampaign
 ;; Purpose: Create funding campaigns for projects
-(: createFundingCampaign (-> Number String String Number Number Number Number))
-(= (createFundingCampaign $creatorId $title $description $targetAmount $deadline $minContribution)
+(: createFundingCampaign (-> Number String String Number Number Number Number Number))
+(= (createFundingCampaign $creatorId $title $description $targetAmount $deadline $minContribution $providedCampaignId)
     (let* 
         (
-            ($campaignId (get-state fundingCounter))
-            ($nextCampaignId (change-state! fundingCounter (+ $campaignId 1)))
+            ($campaignId (if (> $providedCampaignId 0) $providedCampaignId (get-state fundingCounter)))
+            ($nextCampaignId (if (> $providedCampaignId 0) (get-state fundingCounter) (change-state! fundingCounter (+ $campaignId 1))))
             ;; Add campaign to knowledge base
             (() (add-atom &funding (campaign $campaignId $creatorId $title $description $targetAmount)))
             (() (add-atom &funding (campaignDetails $campaignId $deadline $minContribution (currentAmount 0) (status active))))
@@ -254,25 +254,29 @@
 (= (contributeFunding $contributorId $campaignId $amount)
     (let* 
         (
-            ;; Get campaign details
-            ($campaignInfo (match &funding (campaignDetails $campaignId $deadline $minContrib $currentAmount $status) 
+            ;; Get campaign details - extract actual values from expressions
+            ($campaignInfo (match &funding (campaignDetails $campaignId $deadline $minContrib (currentAmount $currentAmount) (status $status)) 
                 ($deadline $minContrib $currentAmount $status)))
-            ((($deadline $minContrib (currentAmount $current) $status)) $campaignInfo)
+            ((($deadline $minContrib $currentAmount $status)) $campaignInfo)
+            ;; Get target amount
+            ($targetAmount (match &funding (campaign $campaignId $creatorId $title $desc $target) $target))
         )
         (if (and (>= $amount $minContrib) (== $status active))
             (let* 
                 (
-                    ($newAmount (+ $current $amount))
+                    ($newAmount (+ $currentAmount $amount))
                     ;; Update campaign amount
-                    (() (remove-atom &funding (campaignDetails $campaignId $deadline $minContrib (currentAmount $current) $status)))
-                    (() (add-atom &funding (campaignDetails $campaignId $deadline $minContrib (currentAmount $newAmount) $status)))
+                    (() (remove-atom &funding (campaignDetails $campaignId $deadline $minContrib (currentAmount $currentAmount) (status $status))))
+                    ;; Check if target reached
+                    ($newStatus (if (>= $newAmount $targetAmount) completed $status))
+                    (() (add-atom &funding (campaignDetails $campaignId $deadline $minContrib (currentAmount $newAmount) (status $newStatus))))
                     ;; Log contribution
                     (() (add-atom &funding (contribution $contributorId $campaignId $amount (timestamp (now)))))
                     ($txId (logTransaction $contributorId 0 0 (funding) $amount 0))
                 )
                 (contributionSuccess $txId $newAmount)
             )
-            (contributionFailure "Invalid contribution")
+            (contributionFailure "Invalid contribution: check amount, status, and deadline")
         )
     )
 )
@@ -386,11 +390,13 @@
 )
 
 ;; === UTILITY FUNCTIONS ===
+!(bind! t (py-atom time))
 
 ;; Function: now
 ;; Purpose: Get current timestamp (placeholder - would integrate with system time)
 (: now (-> Number))
-(= (now) 1640995200) ;; Example timestamp
+(= (now) ((py-dot t time))
+) ;; Example timestamp
 
 ;; Function: validateWalletAddress
 ;; Purpose: Basic wallet address validation
@@ -404,23 +410,23 @@
 
 ; ;; === INITIALIZATION FUNCTIONS ===
 
-; ;; Function: initializeMarketplace
-; ;; Purpose: Set up initial marketplace state
-; (: initializeMarketplace (-> Any))
-; (= (initializeMarketplace)
-;     (let* 
-;         (
-;             ;; Create sample creators
-;             ($alice (registerCreator "Alice Creator" "alice@example.com" "0x123...abc"))
-;             ($bob (registerCreator "Bob Artist" "bob@example.com" "0x456...def"))
-;             ;; Create sample assets
-;             ($nft1 (createAsset $alice "NFT" "Digital Art #1" "Beautiful digital artwork" "ipfs://..." 100 5))
-;             ($video1 (createAsset $bob "Video" "Music Video" "Latest music video" "ipfs://..." 50 10))
-;             ;; Create sample funding campaign
-;             ($campaign1 (createFundingCampaign $alice "New Art Project" 1000 1672531200 10))
-;         )
-;         (marketplaceInitialized $alice $bob $nft1 $video1 $campaign1)
-;     )
-; )
-
+;; Function: initializeMarketplace
+;; Purpose: Set up initial marketplace state
+(: initializeMarketplace (-> Any))
+(= (initializeMarketplace)
+    (let* 
+        (
+            ;; Create sample creators
+            ($alice (registerCreator "Alice Creator" "alice@example.com" "0x123...abc"))
+            ($bob (registerCreator "Bob Artist" "bob@example.com" "0x456...def"))
+            ;; Create sample assets
+            ($nft1 (createAsset $alice "NFT" "Digital Art #1" "Beautiful digital artwork" "ipfs://..." 100 5))
+            ($video1 (createAsset $bob "Video" "Music Video" "Latest music video" "ipfs://..." 50 10))
+            ;; Create sample funding campaign
+            ($campaign1 (createFundingCampaign $alice "New Art Project" 1000 1764031200 10 0))
+        )
+        (marketplaceInitialized $alice $bob $nft1 $video1 $campaign1)
+    )
+)
+!(initializeMarketplace)
 ; !(getTopCreators)

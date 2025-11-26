@@ -43,6 +43,10 @@ export const creatorAPI = {
     return await api.get(`/api/creators/${creatorId}`);
   },
 
+  getByWallet: async (walletAddress) => {
+    return await api.get(`/api/creators/wallet/${walletAddress}`);
+  },
+
   list: async () => {
     return await api.get("/api/creators");
   },

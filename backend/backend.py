@@ -57,6 +57,52 @@ class Config:
 
 config = Config()
 
+# Web3 and Contract Setup
+web3 = Web3(Web3.HTTPProvider(config.ETHEREUM_RPC_URL))
+contract = None
+
+def initialize_contract():
+    """Initialize blockchain contract"""
+    global contract
+    if not contract and config.CONTRACT_ADDRESS:
+        try:
+            # Get contract info from deploy file
+            deploy_path = os.path.join(os.path.dirname(__file__), '..', 'deploy', 'compiled_contract.json')
+            with open(deploy_path, 'r') as f:
+                contract_data = json.load(f)
+            
+            contract_address = contract_data.get('contract_address')
+            contract_abi = contract_data.get('contract_abi')
+            
+            if contract_address and contract_abi:
+                contract = web3.eth.Contract(contract_abi, contract_address)
+                print(f"Contract initialized: {contract_address}")
+            else:
+                print("Contract address or ABI missing in deploy file")
+        except Exception as e:
+            print(f"Failed to initialize contract: {e}")
+
+# Initialize contract on startup
+initialize_contract()
+
+def check_wallet_registered(wallet_address: str) -> bool:
+    """Check if wallet is registered as creator on blockchain"""
+    global contract
+    if not contract:
+        initialize_contract()
+    
+    if not contract:
+        print("Contract not initialized, cannot check registration")
+        return False
+    
+    try:
+        creator_id = contract.functions.creatorByAddress(wallet_address).call()
+        # Handle BigInt return safely
+        return creator_id is not None and int(creator_id) != 0
+    except Exception as e:
+        print(f"Error checking wallet registration: {e}")
+        return False
+
 # MeTTa Knowledge Base Manager
 class MeTTaKnowledgeManager:
     def __init__(self):
@@ -282,6 +328,7 @@ class FundingCampaignRequest(BaseModel):
     target_amount: float = Field(..., gt=0)
     duration_days: int = Field(..., gt=0, le=365)
     min_contribution: float = Field(default=0.01, gt=0)
+    campaign_id: Optional[int] = None  # On-chain campaign ID
 
 class ContributionRequest(BaseModel):
     contributor_wallet: str
@@ -363,8 +410,23 @@ async def startup_event():
 async def register_creator(creator_data: CreatorRequest):
     """Register a new creator in the marketplace"""
     try:
-        # Execute MeTTa query to register creator
         wallet_addr = creator_data.wallet_address.lower()
+        
+        # Check if wallet is already registered in MeTTa
+        query = f'!(getCreatorByWallet "{wallet_addr}")'
+        result = metta_kb.execute_query(query)
+        if result.get("success") and result.get("result"):
+            # Already registered in MeTTa
+            return create_response(
+                False,
+                "Wallet is already registered as a creator",
+                {
+                    "wallet_address": wallet_addr,
+                    "already_registered": True
+                }
+            )
+        
+        # Execute MeTTa query to register creator
         query_args = metta_kb.python_to_metta_args(
             creator_data.name,
             creator_data.email,
@@ -506,6 +568,44 @@ async def list_creators():
             }
         )
         
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/creators/wallet/{wallet_address}", response_model=APIResponse)
+async def get_creator_by_wallet(wallet_address: str):
+    """Retrieve creator information by wallet address"""
+    try:
+        normalized_wallet = wallet_address.lower()
+        query = f'!(getCreatorByWallet "{normalized_wallet}")'
+        result = metta_kb.execute_query(query)
+
+        if result.get("success") and result.get("result"):
+            data = result["result"]
+
+            # Unwrap potential nesting from MeTTa parser
+            if isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
+                data = data[0]
+
+            if isinstance(data, list) and len(data) >= 5 and data[0] == 'creatorInfo':
+                creator_id = data[1]
+                name = data[2]
+                email = data[3]
+                wallet = data[4]
+
+                return create_response(
+                    True,
+                    "Creator retrieved successfully",
+                    {
+                        "creator_id": creator_id,
+                        "name": name,
+                        "email": email,
+                        "wallet": wallet
+                    }
+                )
+
+        raise HTTPException(status_code=404, detail="Creator not found")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -842,6 +942,8 @@ async def create_funding_campaign(campaign_data: FundingCampaignRequest):
             raise HTTPException(status_code=400, detail="Creator not found or invalid creator record")
         deadline = int((datetime.now() + timedelta(days=campaign_data.duration_days)).timestamp())
         
+        campaign_id = campaign_data.campaign_id if campaign_data.campaign_id else 0
+        
         query_args = metta_kb.python_to_metta_args(
             creator_id,
             campaign_data.title,
@@ -849,6 +951,7 @@ async def create_funding_campaign(campaign_data: FundingCampaignRequest):
             campaign_data.target_amount,
             deadline,
             campaign_data.min_contribution,
+            campaign_id
         )
         query = f"!(createFundingCampaign {query_args})"
         
@@ -897,6 +1000,44 @@ async def contribute_funding(contribution_data: ContributionRequest):
         if contributor_id is None:
              raise HTTPException(status_code=400, detail="Contributor wallet not registered")
 
+        # Validate campaign exists and is active
+        campaign_query = f"!(match &funding (campaignDetails {contribution_data.campaign_id} $deadline $minContrib (currentAmount $currentAmount) (status $status)) ($deadline $minContrib (currentAmount $currentAmount) (status $status)))"
+        campaign_result = metta_kb.execute_query(campaign_query)
+        
+        if not campaign_result.get("success") or not campaign_result.get("result"):
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        
+        # Parse campaign details
+        campaign_data = campaign_result["result"]
+        if isinstance(campaign_data, list) and len(campaign_data) > 0:
+            inner = campaign_data[0] if isinstance(campaign_data[0], list) else campaign_data
+            if isinstance(inner, list) and len(inner) >= 4:
+                deadline = inner[0]
+                min_contrib = inner[1]
+                
+                # Parse currentAmount from (currentAmount value)
+                current_amount_expr = inner[2]
+                current_amount = 0
+                if isinstance(current_amount_expr, list) and len(current_amount_expr) >= 2 and str(current_amount_expr[0]) == 'currentAmount':
+                    current_amount = current_amount_expr[1]
+                
+                # Parse status from (status value)
+                status_expr = inner[3]
+                status = 'inactive'
+                if isinstance(status_expr, list) and len(status_expr) >= 2 and str(status_expr[0]) == 'status':
+                    status = status_expr[1]
+                
+                if status != 'active':
+                    raise HTTPException(status_code=400, detail="Campaign is not active")
+                
+                if contribution_data.amount < min_contrib:
+                    raise HTTPException(status_code=400, detail=f"Contribution amount must be at least {min_contrib}")
+                
+                # Check deadline (assuming deadline is timestamp)
+                current_time = int(datetime.now().timestamp())
+                if current_time >= deadline:
+                    raise HTTPException(status_code=400, detail="Campaign deadline has passed")
+
         query_args = metta_kb.python_to_metta_args(
             contributor_id,
             contribution_data.campaign_id,
@@ -939,6 +1080,44 @@ async def contribute_funding(contribution_data: ContributionRequest):
 async def list_campaigns():
     """List all funding campaigns"""
     try:
+        def _normalize_id(value):
+            if isinstance(value, (int, float)):
+                return int(value)
+            if isinstance(value, str) and value.isdigit():
+                return int(value)
+            return value
+
+        def _to_number(value):
+            if isinstance(value, (int, float)):
+                return float(value)
+            if isinstance(value, str):
+                try:
+                    return float(value)
+                except ValueError:
+                    return None
+            if isinstance(value, list) and len(value) > 0:
+                if len(value) >= 2 and isinstance(value[1], (int, float, str)):
+                    nested = _to_number(value[1])
+                    if nested is not None:
+                        return nested
+                for item in value:
+                    nested = _to_number(item)
+                    if nested is not None:
+                        return nested
+            return None
+
+        def _to_status(value):
+            if isinstance(value, str):
+                return value
+            if isinstance(value, list) and len(value) > 0:
+                if str(value[0]) == 'status' and len(value) >= 2:
+                    return _to_status(value[1])
+                for item in value:
+                    resolved = _to_status(item)
+                    if resolved:
+                        return resolved
+            return None
+
         # Use a more robust query to get campaign info
         # We will fetch campaigns and details separately and join them in Python
         # This avoids complex MeTTa matching issues if one part is missing
@@ -958,21 +1137,26 @@ async def list_campaigns():
             if isinstance(raw_data, list):
                 for item in raw_data:
                     if isinstance(item, list) and len(item) >= 6 and item[0] == 'campaignInfo':
-                        c_id = item[1]
-                        campaigns_map[c_id] = {
-                            "id": c_id,
-                            "creator_id": item[2],
+                        raw_id = item[1]
+                        normalized_id = _normalize_id(raw_id)
+                        map_key = str(normalized_id if isinstance(normalized_id, int) else raw_id)
+                        target_amount = _to_number(item[5])
+
+                        campaigns_map[map_key] = {
+                            "id": normalized_id if isinstance(normalized_id, int) else raw_id,
+                            "creator_id": _normalize_id(item[2]),
                             "title": item[3],
                             "description": item[4],
-                            "target_amount": item[5],
+                            "target_amount": target_amount if target_amount is not None else 0.0,
                             # Defaults
-                            "current_amount": 0,
+                            "current_amount": 0.0,
                             "deadline": 0,
-                            "status": "unknown"
+                            "status": "active",
+                            "min_contribution": 0.0
                         }
 
         # 2. Get campaign details
-        details_query = "!(match &funding (campaignDetails $id $deadline $min $current $status) (detailsInfo $id $deadline $current $status))"
+        details_query = "!(match &funding (campaignDetails $id $deadline $min (currentAmount $current) (status $status)) ($id $deadline $min $current $status))"
         details_result = metta_kb.execute_query(details_query)
 
         print("list_campaigns details query", details_query)
@@ -982,31 +1166,25 @@ async def list_campaigns():
              raw_details = details_result["result"]
              if isinstance(raw_details, list):
                  for item in raw_details:
-                     if isinstance(item, list) and len(item) >= 5 and item[0] == 'detailsInfo':
-                         c_id = item[1]
-                         if c_id in campaigns_map:
-                             # Handle (currentAmount X) structure
-                             current_amt = item[3]
-                             if isinstance(current_amt, list) and len(current_amt) > 1 and current_amt[0] == 'currentAmount':
-                                 current_amt = current_amt[1]
-                             
-                             # Check if we already have details for this campaign (duplicate atom case)
-                             # If so, take the one with higher current_amount (assuming progress only goes up)
-                             existing_amt = campaigns_map[c_id].get("current_amount", 0)
-                             
-                             # Ensure numeric comparison
-                             try:
-                                 new_val = float(current_amt)
-                                 old_val = float(existing_amt)
-                                 if new_val >= old_val:
-                                     campaigns_map[c_id]["deadline"] = item[2]
-                                     campaigns_map[c_id]["current_amount"] = current_amt
-                                     campaigns_map[c_id]["status"] = item[4]
-                             except:
-                                 # Fallback if parsing fails
-                                 campaigns_map[c_id]["deadline"] = item[2]
-                                 campaigns_map[c_id]["current_amount"] = current_amt
-                                 campaigns_map[c_id]["status"] = item[4]
+                     if isinstance(item, list) and len(item) >= 5:
+                         raw_id = item[0]
+                         normalized_id = _normalize_id(raw_id)
+                         map_key = str(normalized_id if isinstance(normalized_id, int) else raw_id)
+
+                         if map_key in campaigns_map:
+                             deadline_value = _to_number(item[1])
+                             min_contrib_value = _to_number(item[2])
+                             current_amt_value = _to_number(item[3])
+                             status_value = _to_status(item[4])
+
+                             if deadline_value is not None:
+                                 campaigns_map[map_key]["deadline"] = int(deadline_value)
+                             if min_contrib_value is not None:
+                                 campaigns_map[map_key]["min_contribution"] = float(min_contrib_value)
+                             if current_amt_value is not None:
+                                 campaigns_map[map_key]["current_amount"] = float(current_amt_value)
+                             if status_value:
+                                 campaigns_map[map_key]["status"] = status_value
 
         # 3. Resolve Creator Names
         for c_id, campaign in campaigns_map.items():
