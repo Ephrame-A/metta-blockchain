@@ -58,7 +58,8 @@ You can compile and deploy the contract with Hardhat (`npx hardhat compile`, `np
 3. **Compile & deploy the contract (terminal 2)**
 
    ```bash
-   c
+   npx hardhat compile
+   npx hardhat run scripts/deploy.js --network localhost
    ```
 
 4. **Start the FastAPI backend (terminal 3)**
@@ -101,4 +102,4 @@ You can compile and deploy the contract with Hardhat (`npx hardhat compile`, `np
 | MeTTa fails to initialize | Check `backend/basix_kb.metta` and ensure Hyperon is installed (`pip install hyperon`). |
 | MetaMask transaction fails | Verify MetaMask uses the Hardhat network (`127.0.0.1:8545`) and you imported a funded account. |
 
-This file should guide any developer looking to understand the architectural rationale, setup steps, and extension points for the new Solidity-based implementation.
+

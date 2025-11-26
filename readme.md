@@ -120,15 +120,4 @@ Solidity contract (Hardhat node, on-chain enforcement)
 - Frontend/backend code uses camelCase contract methods (`registerCreator`, `createAsset`, `purchaseAsset`).
 - `deploy/compiled_contract.json` is the single source of truth for ABI/address — avoid manually editing it.
 
-## Troubleshooting
 
-- **`npx hardhat` complains about missing local install (HHE22)**: run `npm install` at the repo root before invoking Hardhat.
-- **Backend can9t find the contract**: re-run `npx hardhat run scripts/deploy.js --network localhost` and restart the backend.
-- **MetaMask transaction fails**: ensure you9re connected to `http://127.0.0.1:8545` and the account has ETH from `npx hardhat node`.
-- **MeTTa not initialized**: verify `hyperon` is installed in `.venv` (`pip install hyperon`) and that `backend/basix_kb.metta` loads without syntax errors.
-
-## Next steps (optional)
-
-1. Write automated integration tests that call the backend APIs and confirm contract events via Hardhat.
-2. Add CI workflows that install dependencies, run Hardhat tests, and start the backend.
-3. Extend MeTTa KB with new agents or reasoning operations — the backend exposes `python_to_metta_args` to help you craft queries.

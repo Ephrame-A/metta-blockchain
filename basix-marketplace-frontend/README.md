@@ -56,8 +56,4 @@ The frontend automatically fetches `/api/blockchain/contract-info` to determine 
 4. Use the frontend to register a creator, create an asset, or purchase an asset. MetaMask will pop up for each transaction.
 5. Inspect Hardhat logs to confirm events such as `AssetCreated` and `AssetPurchased` were emitted.
 
-## Tips
 
-- The frontend uses Tailwind for styling — adjust `tailwind.config.js` to add custom branding colors.
-- If your API runs on another host/port, update `VITE_API_BASE_URL` and restart the dev server.
-- The `Web3Context` exposes `loading`, `account`, and `contract` so you can build new buttons and widgets that reuse the contract instance.
