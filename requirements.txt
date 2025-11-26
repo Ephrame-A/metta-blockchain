@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+web3
+hyperon
+pydantic
+eth-account
+email-validator
