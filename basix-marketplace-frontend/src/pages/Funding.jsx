@@ -92,17 +92,34 @@ const Funding = () => {
 
         if (connected) {
             try {
-                const txHash = await createCampaignOnBlockchain(
+                const result = await createCampaignOnBlockchain(
                     campaignData.title,
                     campaignData.description,
                     parseFloat(campaignData.target_amount),
                     parseInt(campaignData.duration_days),
                     parseFloat(campaignData.min_contribution)
                 );
-                showSnackbar(`Blockchain campaign created! TX: ${txHash}`, "success");
+                showSnackbar(`Blockchain campaign created! TX: ${result.transactionHash}`, "success");
+
+                // Now create in backend with the on-chain ID
+                const backendResponse = await fundingAPI.createCampaign({
+                  creator_wallet: account,
+                  ...campaignData,
+                  target_amount: parseFloat(campaignData.target_amount),
+                  campaign_id: result.campaignId
+                });
+
+                if (backendResponse.success) {
+                  showSnackbar(
+                    `Campaign created successfully! ID: ${result.campaignId}`,
+                    "success"
+                  );
+                } else {
+                  showSnackbar("Blockchain created, but backend failed", "warning");
+                }
             } catch (blockchainError) {
                 console.error("Blockchain campaign creation error:", blockchainError);
-                showSnackbar("Backend campaign created, but blockchain transaction failed: " + blockchainError.message, "warning");
+                showSnackbar("Campaign creation failed: " + blockchainError.message, "error");
             }
         }
 
@@ -126,12 +143,21 @@ const Funding = () => {
   const handleContribute = async () => {
     if (!selectedCampaign || !contributionData.amount) return;
 
+    const amount = parseFloat(contributionData.amount);
+    const minContribution = selectedCampaign.min_contribution || selectedCampaign.minContribution || 0;
+
+    // Validate minimum contribution
+    if (amount < minContribution) {
+      showSnackbar(`Contribution must be at least ${minContribution} ETH`, "error");
+      return;
+    }
+
     setLoading(true);
     try {
       const response = await fundingAPI.contribute({
         campaign_id: selectedCampaign.id || selectedCampaign.campaign_id,
         contributor_wallet: account,
-        amount: parseFloat(contributionData.amount),
+        amount: amount,
       });
 
       if (response.success) {
@@ -144,7 +170,7 @@ const Funding = () => {
             try {
                 const txHash = await contributeToCampaignOnBlockchain(
                     selectedCampaign.id || selectedCampaign.campaign_id,
-                    parseFloat(contributionData.amount)
+                    amount
                 );
                 showSnackbar(`Blockchain contribution successful! TX: ${txHash}`, "success");
             } catch (blockchainError) {
@@ -363,8 +389,8 @@ const Funding = () => {
                     >
                       Contribute
                     </Button>
-                    {/* Add Withdraw Button if creator and target reached */}
-                    {connected && account && campaign.creator_wallet && campaign.creator_wallet.toLowerCase() === account.toLowerCase() && (campaign.raised >= campaign.target) && campaign.status !== "completed" && (
+                    {/* Add Withdraw Button if creator and campaign completed */}
+                    {connected && account && campaign.creator_wallet && campaign.creator_wallet.toLowerCase() === account.toLowerCase() && campaign.status === "completed" && (
                         <Button
                             variant="outlined"
                             fullWidth

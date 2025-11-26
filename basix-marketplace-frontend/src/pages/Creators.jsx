@@ -89,7 +89,43 @@ const Creators = () => {
 
     setLoading(true);
     try {
-      // Register creator in backend/MeTTa
+      // First register on blockchain
+      let blockchainTxHash = null;
+      if (connected && account) {
+        try {
+          const txHash = await registerCreatorOnBlockchain(
+            formData.name,
+            formData.email
+          );
+          
+          if (txHash === "ALREADY_REGISTERED") {
+            showSnackbar(
+              "Wallet already registered on blockchain. Proceeding with backend registration.",
+              "info"
+            );
+          } else {
+            blockchainTxHash = txHash;
+            showSnackbar(
+              `Blockchain registration successful! TX: ${txHash}`,
+              "success"
+            );
+          }
+        } catch (blockchainError) {
+          console.error("Blockchain registration error:", blockchainError);
+          showSnackbar(
+            `Blockchain registration failed: ${blockchainError.message}. Cannot proceed with registration.`,
+            "error"
+          );
+          setLoading(false);
+          return;
+        }
+      } else {
+        showSnackbar("Wallet not connected. Cannot register on blockchain.", "error");
+        setLoading(false);
+        return;
+      }
+
+      // Then register creator in backend/MeTTa
       const response = await creatorAPI.register(formData);
 
       if (response.success) {
@@ -98,40 +134,21 @@ const Creators = () => {
           "success"
         );
 
-        // Optionally register on blockchain
-        if (connected && account) {
-          try {
-            const txHash = await registerCreatorOnBlockchain(
-              formData.name,
-              formData.email
-            );
-            
-            if (txHash === "ALREADY_REGISTERED") {
-                showSnackbar(
-                  "Backend registered. Wallet was already registered on blockchain.",
-                  "info"
-                );
-            } else {
-                showSnackbar(
-                  `Blockchain registration successful! TX: ${txHash}`,
-                  "success"
-                );
-            }
-          } catch (blockchainError) {
-            console.error("Blockchain registration error:", blockchainError);
-            showSnackbar(
-              `Backend registration successful, but blockchain registration failed: ${blockchainError.message}`,
-              "warning"
-            );
-          }
-        }
-
         setDialogOpen(false);
         setFormData({ name: "", email: "", wallet_address: "", bio: "" });
         fetchCreators();
+      } else {
+        throw new Error(response.message || "Backend registration failed");
       }
     } catch (error) {
-      showSnackbar(error.message || "Registration failed", "error");
+      if (error.data?.already_registered) {
+        showSnackbar(
+          "This wallet is already registered as a creator. Please use a different wallet or connect with the registered one.",
+          "warning"
+        );
+      } else {
+        showSnackbar(error.message || "Registration failed", "error");
+      }
     } finally {
       setLoading(false);
     }

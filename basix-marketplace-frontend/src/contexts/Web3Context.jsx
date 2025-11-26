@@ -1,7 +1,8 @@
 // src/contexts/Web3Context.jsx
 import React, { createContext, useContext, useState, useEffect } from "react";
 import Web3 from "web3";
-import { blockchainAPI } from "../utils/api";
+import { creatorAPI } from "../utils/api";
+import compiledContract from "../../../deploy/compiled_contract.json";
 
 const Web3Context = createContext();
 
@@ -22,6 +23,16 @@ export const Web3Provider = ({ children }) => {
   const [contract, setContract] = useState(null);
   const [loading, setLoading] = useState(false);
 
+  // Initialize contract
+  const initializeContract = async (web3Instance) => {
+    const contractInstance = new web3Instance.eth.Contract(
+      compiledContract.contract_abi,
+      compiledContract.contract_address
+    );
+    setContract(contractInstance);
+    return contractInstance;
+  };
+
   // Initialize Web3 and MetaMask connection
   const connectWallet = async () => {
     setLoading(true);
@@ -29,7 +40,6 @@ export const Web3Provider = ({ children }) => {
       if (typeof window.ethereum !== "undefined") {
         const web3Instance = new Web3(window.ethereum);
 
-        // Request account access
         const accounts = await window.ethereum.request({
           method: "eth_requestAccounts",
         });
@@ -39,11 +49,9 @@ export const Web3Provider = ({ children }) => {
           setAccount(accounts[0]);
           setConnected(true);
 
-          // Get chain ID
-          const chainId = await web3Instance.eth.getChainId();
-          setChainId(chainId);
+          const chainIdValue = await web3Instance.eth.getChainId();
+          setChainId(chainIdValue);
 
-          // Initialize contract
           await initializeContract(web3Instance);
 
           console.log("Wallet connected:", accounts[0]);
@@ -59,32 +67,6 @@ export const Web3Provider = ({ children }) => {
     }
   };
 
-  // Initialize smart contract
-  const initializeContract = async (web3Instance) => {
-    try {
-      const contractInfo = await blockchainAPI.getContractInfo();
-      const contractData = contractInfo?.data || contractInfo;
-      const contractAddress = contractData?.contract_address;
-      const contractAbi = contractData?.contract_abi;
-
-      if (contractAddress && contractAbi) {
-        const contractInstance = new web3Instance.eth.Contract(
-          contractAbi,
-          contractAddress
-        );
-        setContract(contractInstance);
-        console.log("Contract initialized:", contractAddress);
-        return contractInstance;
-      }
-
-      console.warn("Contract info missing from backend response");
-    } catch (error) {
-      console.error("Failed to initialize contract:", error);
-    }
-    return null;
-  };
-
-  // Disconnect wallet
   const disconnectWallet = () => {
     setWeb3(null);
     setAccount(null);
@@ -129,7 +111,6 @@ export const Web3Provider = ({ children }) => {
     }
 
     try {
-      // Check if already registered
       const isRegistered = await checkIsCreator(account, activeContract);
       if (isRegistered) {
           console.log("User already registered on blockchain, skipping transaction.");
@@ -148,12 +129,42 @@ export const Web3Provider = ({ children }) => {
       return result.transactionHash;
     } catch (error) {
       console.error("Blockchain registration failed:", error);
-      // Provide more user-friendly error if possible
       if (error.message.includes("Internal JSON-RPC error")) {
           throw new Error("Blockchain transaction failed. You might already be registered or the contract rejected the request.");
       }
       throw error;
     }
+  };
+
+  const ensureCreatorRegisteredOnChain = async (activeContract) => {
+    const walletSource = account || null;
+    if (!walletSource) {
+      return false;
+    }
+
+    try {
+      const normalizedWallet = walletSource.toLowerCase();
+      const response = await creatorAPI.getByWallet(normalizedWallet);
+
+      if (response?.success && response?.data?.name && response?.data?.email) {
+        try {
+          await registerCreatorOnBlockchain(response.data.name, response.data.email);
+        } catch (error) {
+          console.error("Blockchain auto-registration failed:", error);
+          return false;
+        }
+
+        const confirmed = await checkIsCreator(walletSource, activeContract);
+        if (confirmed) {
+          console.log("Creator auto-registered on blockchain for asset flow.");
+        }
+        return confirmed;
+      }
+    } catch (error) {
+      console.error("Failed to resolve creator metadata for auto-registration:", error);
+    }
+
+    return false;
   };
 
   // Create asset on blockchain
@@ -173,10 +184,16 @@ export const Web3Provider = ({ children }) => {
     }
 
     try {
-      // Check if registered
-      const isRegistered = await checkIsCreator(account, activeContract);
+      let isRegistered = await checkIsCreator(account, activeContract);
       if (!isRegistered) {
-          throw new Error("You must be registered as a creator on the blockchain to create assets.");
+        const autoRegistered = await ensureCreatorRegisteredOnChain(activeContract);
+        isRegistered = autoRegistered;
+      }
+
+      if (!isRegistered) {
+        throw new Error(
+          "You must be registered as a creator on the blockchain to create assets. Re-open the Creators tab and register again so your wallet is synced on-chain."
+        );
       }
 
       const normalizedPrice = Number(assetData.price || 0);
@@ -325,8 +342,36 @@ export const Web3Provider = ({ children }) => {
             from: account,
             gas: gasEstimate,
           });
-  
-        return result.transactionHash;
+
+        // Get campaign ID from event
+        const receipt = await web3.eth.getTransactionReceipt(result.transactionHash);
+        let campaignId = null;
+        if (receipt && receipt.logs) {
+          const eventSignature = web3.utils.keccak256("FundingCampaignCreated(uint256,uint256,uint256,uint256)");
+          for (const log of receipt.logs) {
+            if (log.topics[0] === eventSignature && log.address.toLowerCase() === compiledContract.contract_address.toLowerCase()) {
+              try {
+                const event = web3.eth.abi.decodeLog(
+                  [
+                    { type: 'uint256', name: 'campaignId', indexed: true },
+                    { type: 'uint256', name: 'creatorId', indexed: true },
+                    { type: 'uint256', name: 'targetAmount', indexed: false },
+                    { type: 'uint256', name: 'deadline', indexed: false }
+                  ],
+                  log.data,
+                  log.topics.slice(1)
+                );
+                if (event.campaignId) {
+                  campaignId = parseInt(event.campaignId);
+                  break;
+                }
+              } catch (e) {
+              }
+            }
+          }
+        }
+
+        return { transactionHash: result.transactionHash, campaignId };
       } catch (error) {
         console.error("Blockchain campaign creation failed:", error);
         throw error;
@@ -347,9 +392,26 @@ export const Web3Provider = ({ children }) => {
       if (!activeContract || !account) {
         throw new Error("Wallet not connected or contract not initialized");
       }
-  
+
       try {
         const amountWei = Web3.utils.toWei(amountEth.toString(), "ether");
+        
+        const balance = await web3.eth.getBalance(account);
+        if (BigInt(balance) < BigInt(amountWei)) {
+          throw new Error("Insufficient funds in wallet");
+        }
+
+        const campaignDetails = await getCampaignDetailsOnBlockchain(campaignId);
+        if (!campaignDetails.isActive) {
+          throw new Error("Campaign is not active or has ended");
+        }
+        if (parseFloat(amountEth) < parseFloat(Web3.utils.fromWei(campaignDetails.minContribution, 'ether'))) {
+          throw new Error(`Contribution amount is below minimum required (${Web3.utils.fromWei(campaignDetails.minContribution, 'ether')} ETH)`);
+        }
+        const currentTime = Math.floor(Date.now() / 1000);
+        if (currentTime >= parseInt(campaignDetails.deadline)) {
+          throw new Error("Campaign deadline has passed");
+        }
         
         const gasEstimate = await activeContract.methods
           .contributeToCampaign(campaignId)
@@ -369,7 +431,20 @@ export const Web3Provider = ({ children }) => {
         return result.transactionHash;
       } catch (error) {
         console.error("Blockchain contribution failed:", error);
-        throw error;
+        
+        if (error.message.includes("Campaign not active")) {
+          throw new Error("Campaign is not active or has ended");
+        } else if (error.message.includes("Campaign ended")) {
+          throw new Error("Campaign deadline has passed");
+        } else if (error.message.includes("Contribution too low")) {
+          throw new Error("Contribution amount is below minimum required");
+        } else if (error.message.includes("insufficient funds")) {
+          throw new Error("Insufficient funds in your wallet");
+        } else if (error.message.includes("Internal JSON-RPC error")) {
+          throw new Error("Blockchain transaction failed. Please check campaign status and try again.");
+        } else {
+          throw error;
+        }
       }
   };
 
@@ -405,6 +480,38 @@ export const Web3Provider = ({ children }) => {
         console.error("Blockchain withdrawal failed:", error);
         throw error;
       }
+  };
+
+  // Get campaign details from blockchain
+  const getCampaignDetailsOnBlockchain = async (campaignId) => {
+    let activeContract = contract;
+    if (!activeContract) {
+        if (web3) {
+            activeContract = await initializeContract(web3);
+        } else {
+             throw new Error("Wallet not connected");
+        }
+    }
+
+    if (!activeContract) {
+      throw new Error("Contract not initialized");
+    }
+
+    try {
+      const details = await activeContract.methods.fundingCampaigns(campaignId).call();
+      return {
+        creatorId: details[0],
+        description: details[1],
+        targetAmount: details[2],
+        currentAmount: details[3],
+        deadline: details[4],
+        minContribution: details[5],
+        isActive: details[6],
+      };
+    } catch (error) {
+      console.error("Failed to get campaign details:", error);
+      throw error;
+    }
   };
 
   // Listen for account changes
@@ -447,6 +554,7 @@ export const Web3Provider = ({ children }) => {
     loading,
     connectWallet,
     disconnectWallet,
+    checkIsCreator,
     registerCreatorOnBlockchain,
     createAssetOnBlockchain,
     purchaseAssetOnBlockchain,
@@ -454,7 +562,7 @@ export const Web3Provider = ({ children }) => {
     createCampaignOnBlockchain,
     contributeToCampaignOnBlockchain,
     withdrawCampaignFundsOnBlockchain,
-    checkIsCreator,
+    getCampaignDetailsOnBlockchain,
   };
 
   return <Web3Context.Provider value={value}>{children}</Web3Context.Provider>;
